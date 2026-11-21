@@ -1,0 +1,200 @@
+name: Publish Docker image
+
+# Un tag vX.Y.Z prueba y escanea la imagen y, tras la aprobación del environment
+# `runtime-release`, la publica firmada (cosign sin llaves), con SBOM y con
+# procedencia SLSA.
+#
+# La identidad de la firma es este archivo en el tag
+# (…/docker-publish.yml@refs/tags/vX.Y.Z) y es la que exigen la CLI y el
+# template store. Por eso la firma se hace aquí: si se mueve a otro workflow,
+# cambia la identidad y todo lo publicado después se rechaza.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions: {}
+
+env:
+  IMAGE: jairoprogramador/vex-runtime-springboot-azure-starter
+
+jobs:
+  probar:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build (amd64, local)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          load: true
+          platforms: linux/amd64
+          tags: starter:test
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          VEX_VERSION="$(docker image inspect starter:test --format '{{index .Config.Labels "io.vex.runtime.vexd"}}')"
+          export VEX_VERSION
+          sh tests/smoke.sh starter:test
+
+      - name: Tamaño
+        run: |
+          set -euo pipefail
+          docker pull -q jairoprogramador/vex-runtime-springboot-azure:latest
+          {
+            echo "| Imagen | Bytes |"
+            echo "|---|---|"
+            echo "| starter (esta) | $(docker image inspect starter:test --format '{{.Size}}') |"
+            echo "| vex-runtime-springboot-azure:latest | $(docker image inspect jairoprogramador/vex-runtime-springboot-azure:latest --format '{{.Size}}') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Antes de publicar: una imagen con un CVE crítico con parche nunca llega
+      # al registro. Solo amd64; arm64 comparte el mismo userland fijado por digest.
+      - name: Trivy (bloquea con CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: starter:test
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+          trivyignores: .trivyignore
+
+  publicar:
+    needs: probar
+    runs-on: ubuntu-24.04
+    environment: runtime-release # aprobación manual; aquí viven los secretos de Docker Hub
+    permissions:
+      contents: read
+      id-token: write # firma sin llaves (cosign keyless)
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          # Sin latest: el template store referencia una versión fija.
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha
+
+      # Sin atestaciones de buildx: el digest que se firma es el del índice
+      # multi-arquitectura, el SBOM lo genera syft y la procedencia, el job de abajo.
+      # Sin caché: lo que se publica se construye entero desde el commit del tag, no
+      # desde capas que otro run (de cualquier rama) haya dejado en la caché de Actions.
+      - name: Build and push Docker image
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+          no-cache: true
+          pull: true
+
+      - name: Referencia por digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "El build no devolvió un digest"; exit 1; }
+          echo "REF=${IMAGE}@${DIGEST}" >> "$GITHUB_ENV"
+
+      - name: Instalar cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: 'v3.1.4'
+
+      # Siempre por digest, nunca por tag: se firma el contenido, no un nombre movible.
+      - name: Firmar (sin llaves)
+        run: cosign sign --yes "$REF"
+
+      - name: SBOM (SPDX) con syft
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.REF }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+          artifact-name: sbom-${{ github.ref_name }}.spdx.json
+          upload-release-assets: false
+
+      - name: Atestar el SBOM (firmado, queda en el registro)
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REF"
+
+      - name: Verificar lo recién firmado (misma regla que usa la CLI)
+        env:
+          SIGNER: https://github.com/${{ github.repository }}/.github/workflows/docker-publish.yml@${{ github.ref }}
+          OIDC_ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          set -euo pipefail
+          cosign verify "$REF" \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$OIDC_ISSUER" > /dev/null
+          cosign verify-attestation "$REF" --type spdxjson \
+            --certificate-identity "$SIGNER" --certificate-oidc-issuer "$OIDC_ISSUER" > /dev/null
+
+      - name: Resumen con la referencia a fijar en el template store
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "## Imagen publicada"
+            echo
+            echo '```'
+            echo "${IMAGE}:${VERSION}@${DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  procedencia:
+    needs: publicar
+    permissions:
+      actions: read # leer el workflow que construyó la imagen
+      id-token: write # firmar la procedencia
+      packages: write # lo exige el generador; no se usa con Docker Hub
+    # Única excepción a "Actions por SHA": el generador SLSA comprueba su propia
+    # referencia y solo admite un tag (v2.1.0 = f7dd8c54c2067bafc12ca7a55595d5ee9b75204a).
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@v2.1.0
+    with:
+      image: jairoprogramador/vex-runtime-springboot-azure-starter
+      digest: ${{ needs.publicar.outputs.digest }}
+      registry-username: ${{ vars.DOCKERHUB_USERNAME }}
+    secrets:
+      # Un workflow reutilizable no recibe secretos de environment: este token
+      # es un secreto del repositorio, distinto del de `publicar`.
+      registry-password: ${{ secrets.DOCKERHUB_PROVENANCE_TOKEN }}

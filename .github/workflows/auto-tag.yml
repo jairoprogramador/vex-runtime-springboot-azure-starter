@@ -1,0 +1,61 @@
+name: Auto Semantic Version Tag & Release
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  semver:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # crear el release; el tag lo empuja el token de abajo
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # historial y tags: de ahí sale la versión
+
+      - name: Siguiente versión
+        id: version
+        run: |
+          set -euo pipefail
+          tag="$(sh scripts/siguiente-version.sh)"
+          [[ -z "$tag" || "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "versión inesperada: $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Un tag empujado con GITHUB_TOKEN no dispara otros workflows, y docker-publish.yml
+      # arranca con el tag: hace falta un token personal. Solo lo ve este paso y solo lo usa
+      # git (ninguna action de terceros): debe ser un PAT de permisos finos, limitado a este
+      # repositorio y con «Contents: Read and write» como único permiso.
+      - name: Crear y empujar el tag
+        if: steps.version.outputs.tag != ''
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          TAG_PUSH_TOKEN: ${{ secrets.WORKFLOW_TRIGGER_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$TAG_PUSH_TOKEN" ] || { echo "falta el secreto WORKFLOW_TRIGGER_TOKEN"; exit 1; }
+          git tag "$TAG" "$GITHUB_SHA"
+          # El token viaja por el entorno al ayudante de credenciales: no aparece en argumentos ni en la URL
+          # (por eso las comillas simples: lo expande el ayudante, no este shell).
+          # shellcheck disable=SC2016
+          git -c credential.helper= \
+            -c credential.helper='!f() { echo username=x-access-token; echo "password=$TAG_PUSH_TOKEN"; }; f' \
+            push "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
+
+      - name: Crear el release
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Release $TAG" --verify-tag --generate-notes
